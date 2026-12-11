@@ -550,7 +550,6 @@ char armed = 0;
 volatile uint8_t demag_watch = 0; // set when the pending COM_TIMER interrupt is the watchdog
 volatile uint8_t demag_state = DEMAG_NONE;
 uint8_t demag_cut_shift = 16; // power cut is duty >> shift, set from eepromBuffer.demag_comp
-#define SINE_START_ONCE 2
 #define SINE_START_TICKS ((3U * LOOP_FREQUENCY_HZ) / 2U)
 // Speed is inverse step delay: divide the old delays by 1.3.
 #define SINE_START_SLOW_DELAY (70000U / (13U * eepromBuffer.motor_poles))
@@ -566,6 +565,18 @@ volatile uint8_t sine_dshot_zero = 0;
 static volatile uint8_t sine_start_state = 0;
 static volatile uint8_t sine_turtle_override = 0;
 
+static void stopSineStartup(void)
+{
+    DISABLE_COM_TIMER_INT();
+    maskPhaseInterrupts();
+    SET_DUTY_CYCLE_ALL(0);
+    allOff();
+    stepper_sine = 0;
+    running = 0;
+    duty_cycle_setpoint = 0;
+    do_once_sinemode = 1;
+}
+
 // DShot temporary reverse persists until the normal-direction command arrives.
 // In particular, zero throttle and ESC disarming must not clear this override.
 void setSineTurtleOverride(uint8_t enabled)
@@ -574,27 +585,20 @@ void setSineTurtleOverride(uint8_t enabled)
         return;
     }
     sine_turtle_override = enabled;
-    if (eepromBuffer.use_sine_start == SINE_START_ONCE) {
+    if (eepromBuffer.use_sine_start == 1) {
         sine_start_ticks = 0;
         sine_zero_ticks = 0;
         sine_start_state = enabled ? 2 : 0;
         if (stepper_sine) {
-            DISABLE_COM_TIMER_INT();
-            maskPhaseInterrupts();
-            SET_DUTY_CYCLE_ALL(0);
-            allOff();
-            stepper_sine = 0;
-            running = 0;
-            duty_cycle_setpoint = 0;
-            do_once_sinemode = 1;
+            stopSineStartup();
         }
     }
 }
 
 static uint8_t sineStartEnabled(void)
 {
-    return eepromBuffer.use_sine_start == 1
-        || (eepromBuffer.use_sine_start == SINE_START_ONCE && !sine_turtle_override && sine_start_state != 2);
+    return eepromBuffer.use_sine_start == 1 && eepromBuffer.comp_pwm && !eepromBuffer.rc_car_reverse
+        && !running && !sine_turtle_override && sine_start_state != 2;
 }
 uint16_t zero_input_count = 0;
 
@@ -663,6 +667,7 @@ void loadEEpromSettings()
 {
     
     read_flash_bin(eepromBuffer.buffer, eeprom_address, sizeof(eepromBuffer.buffer));
+    eepromBuffer.use_sine_start = eepromBuffer.use_sine_start == 1;
   
     eepromBuffer.demag_comp = 1; 
     if (eepromBuffer.demag_comp > 4) {
@@ -820,7 +825,6 @@ void loadEEpromSettings()
     }
     reverse_speed_threshold = map(motor_kv, 300, 3000, 1000, 500);
 
-    eepromBuffer.use_sine_start = 2;
     eepromBuffer.sine_mode_power = 4;
 }
 
@@ -1173,49 +1177,25 @@ void setInput()
 #ifdef FIXED_DUTY_MODE
         input = FIXED_DUTY_MODE_POWER * 20 + 47;
 #else
-        if (eepromBuffer.use_sine_start == 1) {
-            if (adjusted_input < 30) { // dead band ?
+        if (use_speed_control_loop) {
+            if (drive_by_rpm) {
+                target_e_com_time = 60000000 / map(adjusted_input, 47, 2047, MINIMUM_RPM_SPEED_CONTROL, MAXIMUM_RPM_SPEED_CONTROL) / (eepromBuffer.motor_poles / 2);
+            }
+            if (drive_by_rpm && adjusted_input < 47) {
                 input = 0;
-            }
-            if (adjusted_input > 30 && adjusted_input < (eepromBuffer.sine_mode_changeover_thottle_level * 20)) {
-                input = map(adjusted_input, 30,
-                    (eepromBuffer.sine_mode_changeover_thottle_level * 20), 47, 160);
-            }
-            if (adjusted_input >= (eepromBuffer.sine_mode_changeover_thottle_level * 20)) {
-                input = map(adjusted_input, (eepromBuffer.sine_mode_changeover_thottle_level * 20),
-                    2047, 160, 2047);
+                speedPid.error = 0;
+                input_override = 0;
+            } else {
+                input = (uint16_t)(input_override / 10000);
+                if (input > 2047) {
+                    input = 2047;
+                }
+                if (input < 48) {
+                    input = 48;
+                }
             }
         } else {
-            if (use_speed_control_loop) {
-                if (drive_by_rpm) {
-                    target_e_com_time = 60000000 / map(adjusted_input, 47, 2047, MINIMUM_RPM_SPEED_CONTROL, MAXIMUM_RPM_SPEED_CONTROL) / (eepromBuffer.motor_poles / 2);
-                    if (adjusted_input < 47) { // dead band ?
-                        input = 0;
-                        speedPid.error = 0;
-                        input_override = 0;
-                    } else {
-                        input = (uint16_t)(input_override / 10000); // speed control pid override
-                        if (input > 2047) {
-                            input = 2047;
-                        }
-                        if (input < 48) {
-                            input = 48;
-                        }
-                    }
-                } else {
-
-                    input = (uint16_t)(input_override / 10000); // speed control pid override
-                    if (input > 2047) {
-                        input = 2047;
-                    }
-                    if (input < 48) {
-                        input = 48;
-                    }
-                }
-            } else {
-
-                input = adjusted_input;
-            }
+            input = adjusted_input;
         }
 #endif
     }
@@ -1226,8 +1206,8 @@ void setInput()
         return; // Keep tone output only while throttle remains stopped.
     }
 #ifndef BRUSHED_MODE
-    if (eepromBuffer.use_sine_start == SINE_START_ONCE && !sine_turtle_override && armed
-        && sine_start_state != 2) {
+#ifndef GIMBAL_MODE
+    if (armed && sineStartEnabled()) {
         if (input > 47) {
             if (sine_start_state == 0) {
                 demag_watch = 0;
@@ -1253,13 +1233,11 @@ void setInput()
             }
         } else if (sine_start_state == 1) {
             sine_start_state = 2;
-            stepper_sine = 0;
-            running = 0;
-            SET_DUTY_CYCLE_ALL(0);
-            allOff();
+            stopSineStartup();
         }
     }
-if (!stepper_sine && armed) {
+#endif
+    if (!stepper_sine && armed) {
         if (input >= 47 + (80 * sineStartEnabled())) {
             if (running == 0) {
                 allOff();
@@ -1270,11 +1248,7 @@ if (!stepper_sine && armed) {
                 last_duty_cycle = min_startup_duty;
             }
 
-            if (eepromBuffer.use_sine_start == 1) {
-                duty_cycle_setpoint = map(input, 137, 2047, minimum_duty_cycle+40, 2000);
-            } else {
-                duty_cycle_setpoint = map(input, 47, 2047, minimum_duty_cycle, 2000);
-            }
+            duty_cycle_setpoint = map(input, 47, 2047, minimum_duty_cycle, 2000);
 
             if (!eepromBuffer.rc_car_reverse) {
                 prop_brake_active = 0;
@@ -1967,7 +1941,6 @@ int main(void)
     RELOAD_WATCHDOG_COUNTER();
 #ifdef GIMBAL_MODE
     eepromBuffer.bi_direction = 1;
-    eepromBuffer.use_sine_start = 1;
 #endif
 
 #ifdef USE_ADC_INPUT
@@ -2305,6 +2278,10 @@ if(zero_crosses < 5){
                 zero_crosses = 0;
                 zcfoundroutine();
             }
+        } else if (!sineStartEnabled()) {
+            // A live configuration change can disable startup during the ramp.
+            stopSineStartup();
+            sine_start_state = 0;
         } else { // stepper sine
 
 #ifdef GIMBAL_MODE
@@ -2330,12 +2307,10 @@ if(zero_crosses < 5){
             }
 #else
 
-            if (input > 47 && armed) {
-
-                // Timed startup is driven by elapsed time, never throttle magnitude.
-                uint8_t timed_start = eepromBuffer.use_sine_start == SINE_START_ONCE;
+            if (input > 47 && armed && sine_start_state == 1) {
+                // The ramp speed is driven by elapsed time.
                 uint32_t ramp_ticks = sine_start_ticks;
-                if (do_once_sinemode && (timed_start || input < 137)) {
+                if (do_once_sinemode) {
                     // disable commutation interrupt in case set
                     DISABLE_COM_TIMER_INT();
                     maskPhaseInterrupts();
@@ -2347,44 +2322,27 @@ if(zero_crosses < 5){
                     allpwm();
                     do_once_sinemode = 0;
                 }
-                if ((timed_start && !sine_exit_requested && ramp_ticks < SINE_START_TICKS)
-                    || (!timed_start && input < 137)) { // sine wave stepper
+                if (!sine_exit_requested && ramp_ticks < SINE_START_TICKS) {
 
                     advanceincrement();
-                    if (timed_start) {
-                        uint32_t slow_delay = SINE_START_SLOW_DELAY;
-                        uint32_t fast_delay = SINE_START_FAST_DELAY;
-                        step_delay = slow_delay - ((slow_delay - fast_delay) * ramp_ticks) / SINE_START_TICKS;
-                        // A packet can request exit while this step is being prepared.
-                        if (sine_exit_requested) {
-                            step_delay = sine_exit_delay;
-                        }
-                    } else {
-                        step_delay = map(input, 48, 120, 7000 / eepromBuffer.motor_poles, 810 / eepromBuffer.motor_poles);
+                    uint32_t slow_delay = SINE_START_SLOW_DELAY;
+                    uint32_t fast_delay = SINE_START_FAST_DELAY;
+                    step_delay = slow_delay - ((slow_delay - fast_delay) * ramp_ticks) / SINE_START_TICKS;
+                    // A packet can request exit while this step is being prepared.
+                    if (sine_exit_requested) {
+                        step_delay = sine_exit_delay;
                     }
                     delayMicros(step_delay);
                     e_rpm = 600 / step_delay; // in hundreds so 33 e_rpm is 3300 actual erpm
 
                 } else {
-                    if (!timed_start) {
-                        do_once_sinemode = 1;
-                    }
                     advanceincrement();
-                    if (timed_start) {
-                        // Early exit finishes this electrical revolution at its last speed.
-                        // Normal completion reaches maximum sine speed before handoff.
-                        step_delay = sine_exit_requested
-                            ? sine_exit_delay : SINE_START_FAST_DELAY;
-                    } else if (input > 200) {
-                        phase_A_position = 0;
-                        step_delay = 80;
-                    }
+                    // Finish this electrical revolution at the exit speed before handoff.
+                    step_delay = sine_exit_requested ? sine_exit_delay : SINE_START_FAST_DELAY;
 
                     delayMicros(step_delay);
                     if (phase_A_position == 0) {
-                        if (eepromBuffer.use_sine_start == SINE_START_ONCE) {
-                            sine_start_state = 2;
-                        }
+                        sine_start_state = 2;
                         stepper_sine = 0;
                         running = 1;
                         old_routine = 1;
@@ -2401,10 +2359,8 @@ if(zero_crosses < 5){
                         }
                         commutate();
                         generatePwmTimerEvent();
-                        if (timed_start) {
-                            // Recompute normal duty from the original idle throttle now.
-                            setInput();
-                        }
+                        // Recompute normal duty from the original idle throttle now.
+                        setInput();
                     }
                 }
 

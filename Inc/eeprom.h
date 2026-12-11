@@ -14,7 +14,7 @@ typedef union EEprom_u {
         char firmware_name[12]; //5-16
         uint8_t dir_reversed; // 17
         uint8_t bi_direction; // 18
-        uint8_t use_sine_start; // 19: 0 off, 1 continuous, 2 timed one-shot
+        uint8_t use_sine_start; // 19: 1 enables timed slow startup; default 0 (off)
         uint8_t comp_pwm; // 20
         uint8_t variable_pwm; // 21
         uint8_t stuck_rotor_protection; // 22

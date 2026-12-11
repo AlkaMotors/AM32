@@ -152,7 +152,7 @@ static const struct parameter {
         { "BEEP_VOLUME",            T_UINT8, 0, 11,  5, &eepromBuffer.beep_volume},
         { "VARIABLE_PWM",           T_BOOL,  0, 1,   1, &eepromBuffer.variable_pwm},
         { "PWM_FREQUENCY",          T_UINT8, 8, 48,  24, &eepromBuffer.pwm_frequency},
-        { "USE_SIN_START",          T_UINT8, 0, 2,   0, &eepromBuffer.use_sine_start},
+        { "USE_SIN_START",          T_UINT8, 0, 1,   0, &eepromBuffer.use_sine_start},
         { "COMP_PWM",               T_BOOL,  0, 1,   1, &eepromBuffer.comp_pwm},
         { "STUCK_ROTOR_PROTECTION", T_BOOL,  0, 1,   1, &eepromBuffer.stuck_rotor_protection},
         { "ADVANCE_LEVEL",          T_UINT8, 0, 4,   2, &eepromBuffer.advance_level},
@@ -339,6 +339,8 @@ static void handle_param_GetSet(CanardInstance* ins, CanardRxTransfer* transfer)
                 uint8_t *ptr8 = (uint8_t *)p->ptr;
                 if (ptr8 == &eepromBuffer.limits.current) {
                     *ptr8 = req.value.integer_value / 2;
+                } else if (ptr8 == &eepromBuffer.use_sine_start) {
+                    *ptr8 = req.value.integer_value == 1;
                 } else {
                     *ptr8 = req.value.integer_value;
                 }
